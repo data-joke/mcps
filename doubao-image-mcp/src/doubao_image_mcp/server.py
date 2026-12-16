@@ -4,7 +4,7 @@
 - 中转地址与 API Key 全部来自环境变量，代码中不含任何真实域名或密钥。
 - 始终向上游请求 ``response_format=url``，只把图片 URL 返回给客户端，绝不返回 base64；
   图片本体是对象存储签名直链，由调用方直连下载，不占用中转带宽。
-- 提供可选的本地保存能力（generate_image 的 save_dir 参数、独立的 download_image 工具），
+- 每次生成后自动把图片保存到本地（默认桌面，可用 save_path 指定目录或文件路径），
   避免签名 URL 约 24 小时过期后图片丢失；下载同样直连对象存储，不过中转。
 """
 
@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -112,15 +114,62 @@ def _resolve_save_paths(urls: list[str], save_dir: str) -> list[Path]:
     ]
 
 
+def _desktop_dir() -> Path:
+    """跨平台定位桌面目录：Linux 走 XDG 标准解析，Windows/macOS 探测常见位置，兜底主目录。
+
+    覆盖场景：
+    - Windows：普通桌面 ~/Desktop、OneDrive 重定向（英文 Desktop / 中文"桌面"）
+    - macOS：~/Desktop（Finder 显示名本地化，但实际目录固定为 Desktop）
+    - Linux：xdg-user-dir DESKTOP（适配任意语言本地化，如 ~/桌面、~/Bureau）
+    """
+    home = Path.home()
+
+    # Linux 桌面目录由 xdg-user-dirs 管理，且可被本地化成任意名字，问权威实现最稳
+    if os.name != "nt":
+        xdg = shutil.which("xdg-user-dir")
+        if xdg:
+            try:
+                result = subprocess.run(
+                    [xdg, "DESKTOP"], capture_output=True, text=True, timeout=3
+                )
+                p = Path(result.stdout.strip())
+                if result.returncode == 0 and str(p) not in ("", str(home)) and p.is_dir():
+                    return p
+            except Exception:  # xdg 异常不影响后续探测
+                pass
+
+    for candidate in (
+        home / "Desktop",
+        home / "OneDrive" / "Desktop",
+        home / "OneDrive" / "桌面",
+        home / "桌面",
+    ):
+        if candidate.is_dir():
+            return candidate
+    return home
+
+
+def _plan_save_paths(urls: list[str], save_path: str) -> list[Path]:
+    """规划保存路径：留空 → 桌面；目录 → 时间戳文件名；单图 + 完整文件路径 → 原样。"""
+    p = save_path.strip()
+    if p:
+        base = Path(p).expanduser()
+        # 带后缀、非已存在目录、且只有一张图 → 视为完整文件路径
+        if base.suffix and not base.is_dir() and len(urls) == 1:
+            return [base]
+        return _resolve_save_paths(urls, str(base))
+    return _resolve_save_paths(urls, str(_desktop_dir()))
+
+
 @mcp.tool()
 async def generate_image(
     prompt: str,
     size: str = DEFAULT_SIZE,
     model: str = "",
     watermark: bool = False,
-    save_dir: str = "",
+    save_path: str = "",
 ) -> str:
-    """生成一张图片，返回图片 URL（固定 URL，不返回 base64）。
+    """生成一张图片，返回图片 URL 并自动保存到本地（默认桌面）。
 
     Args:
         prompt: 画面描述，中英文均可，描述越具体效果越好。
@@ -128,8 +177,7 @@ async def generate_image(
             不支持 "auto"（上游仅图层分解模式接受，普通生图会报 400）。
         model: 模型名，留空则使用服务端配置的默认模型（DOUBAO_IMAGE_MODEL）。
         watermark: 是否在图片上加 AI 水印，默认不加。
-        save_dir: 可选。指定本地目录则生成后立即把图片下载保存到该目录（推荐，
-            因为 URL 约 24 小时失效）；留空则只返回 URL，不保存。
+        save_path: 图片保存位置，默认保存到桌面；可指定目录（自动命名）或完整文件路径。
     """
     key = _api_key()
     base_url = _base_url()
@@ -185,54 +233,28 @@ async def generate_image(
         *urls,
     ]
 
-    # 可选：生成后立即落盘，防止签名 URL 过期。
+    # 生成后立即落盘（默认桌面），防止签名 URL 过期。
     # 单张保存失败不影响整体返回——URL 是主要交付物，保存失败只附加警告
-    if save_dir.strip():
-        paths = _resolve_save_paths(urls, save_dir.strip())
-        saved: list[str] = []
-        failed: list[str] = []
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            for u, p in zip(urls, paths):
-                try:
-                    await _download_to_file(client, u, p)
-                    saved.append(str(p.resolve()))
-                except Exception as exc:  # 保存是锦上添花，失败不吞掉已生成的 URL
-                    failed.append(f"{p.name}: {exc}")
-        if saved:
-            lines += ["", "已保存到本地：", *saved]
-        if failed:
-            lines += ["", "⚠️ 部分图片保存失败（不影响上方 URL，可手动下载或重试）：", *failed]
+    paths = _plan_save_paths(urls, save_path)
+    saved: list[str] = []
+    failed: list[str] = []
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for u, p in zip(urls, paths):
+            try:
+                await _download_to_file(client, u, p)
+                saved.append(str(p.resolve()))
+            except Exception as exc:  # 保存是锦上添花，失败不吞掉已生成的 URL
+                failed.append(f"{p.name}: {exc}")
+    if saved:
+        lines += ["", "已保存到本地：", *saved]
+    if failed:
+        lines += ["", "⚠️ 部分图片保存失败（不影响上方 URL，可手动下载或重试）：", *failed]
 
     lines += [
         "",
         "提示：URL 为签名直链（约 24 小时失效），请及时下载保存；下载走对象存储，不占用中转带宽。",
     ]
     return "\n".join(lines)
-
-
-@mcp.tool()
-async def download_image(url: str, path: str = "") -> str:
-    """把 generate_image 返回的图片 URL 下载保存到本地（直连对象存储，不过中转）。
-
-    Args:
-        url: generate_image 返回的图片直链。
-        path: 保存位置。留空保存到当前工作目录；传目录则存到该目录；
-            传完整文件路径则按指定路径保存。文件名默认带时间戳，避免覆盖。
-    """
-    if not (url.startswith("https://") or url.startswith("http://")):
-        raise RuntimeError("url 必须是 http(s) 图片直链。")
-
-    target = Path(path).expanduser() if path.strip() else Path.cwd()
-    # path 是已存在的目录、以分隔符结尾、或没有扩展名 → 视为目录，自动生成文件名
-    if target.is_dir() or path.endswith(("/", "\\")) or target.suffix == "":
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        target = target / f"seedream_{stamp}{_ext_from_url(url)}"
-
-    timeout = _timeout()
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        saved = await _download_to_file(client, url, target)
-
-    return f"已下载：{saved.resolve()}"
 
 
 def main() -> None:
