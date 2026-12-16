@@ -19,13 +19,23 @@
    - Windows：powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 3. 服务启动命令为：
    uvx --from 'git+https://github.com/data-joke/mcps#subdirectory=doubao-image-mcp' doubao-image-mcp
-   请按当前工具的方式把它注册为用户级 MCP（如 Claude Code 用 claude mcp add --scope user；
-   桌面端或其他 Agent 则把上面的启动命令和环境变量写入其用户级 mcpServers 配置）。
-4. 该 MCP 需要两个环境变量：
+   所有 MCP 客户端的用户级配置通用形态如下，请按当前工具的规则适配写入（Claude Code 可直接用
+   claude mcp add --scope user 逐项传入；其他工具写入其用户级 mcpServers 配置文件；
+   若当前工具只支持在界面里手动添加，则把适配好的 JSON 展示出来，引导我粘贴保存）：
+   {
+     "mcpServers": {
+       "doubao-image": {
+         "command": "uvx",
+         "args": ["--from", "git+https://github.com/data-joke/mcps#subdirectory=doubao-image-mcp", "doubao-image-mcp"],
+         "env": { "DOUBAO_IMAGE_BASE_URL": "<服务地址>", "DOUBAO_IMAGE_API_KEY": "<访问令牌>" }
+       }
+     }
+   }
+4. env 中两个变量的含义：
    - DOUBAO_IMAGE_BASE_URL：服务地址（形如 https://xxx/v1）
    - DOUBAO_IMAGE_API_KEY：访问令牌（sk- 开头）
    如果我没有提供这两个值，先向我索取，拿到后再继续安装；不要编造或使用占位符，
-   它们只允许写入该 MCP 的环境变量配置，不得写进代码或提交到仓库。
+   它们只允许写入该 MCP 的配置，不得写进代码或提交到仓库。
 5. 如果依赖下载缓慢，可设置环境变量 UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple/ 走国内镜像。
 6. 安装后确认 MCP 已连接，再用提示词 "a cute cat" 生成一张 1K 测试图，把图片链接发给我。
 ```
