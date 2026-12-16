@@ -114,15 +114,41 @@ def _resolve_save_paths(urls: list[str], save_dir: str) -> list[Path]:
     ]
 
 
+def _windows_desktop() -> Path | None:
+    """读注册表拿 Windows 真实桌面（权威值，覆盖 OneDrive 重定向场景）。
+
+    OneDrive 重定向后 ~/Desktop 与 ~/OneDrive/Desktop 会并存，探测顺序可能选错，
+    只有注册表 User Shell Folders 指向的才是资源管理器实际使用的桌面。
+    """
+    try:
+        import winreg  # Windows 专属模块，函数内导入保证跨平台可 import
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            raw = winreg.QueryValueEx(key, "Desktop")[0]
+        p = Path(os.path.expandvars(raw))
+        return p if p.is_dir() else None
+    except Exception:
+        return None
+
+
 def _desktop_dir() -> Path:
-    """跨平台定位桌面目录：Linux 走 XDG 标准解析，Windows/macOS 探测常见位置，兜底主目录。
+    """跨平台定位桌面目录，全部优先问各系统的权威来源，兜底常见位置/主目录。
 
     覆盖场景：
-    - Windows：普通桌面 ~/Desktop、OneDrive 重定向（英文 Desktop / 中文"桌面"）
+    - Windows：注册表权威值（含 OneDrive 重定向），探测仅作兜底
     - macOS：~/Desktop（Finder 显示名本地化，但实际目录固定为 Desktop）
     - Linux：xdg-user-dir DESKTOP（适配任意语言本地化，如 ~/桌面、~/Bureau）
     """
     home = Path.home()
+
+    # Windows：注册表是权威（OneDrive 重定向后两个 Desktop 并存，探测会选错）
+    if os.name == "nt":
+        win = _windows_desktop()
+        if win is not None:
+            return win
 
     # Linux 桌面目录由 xdg-user-dirs 管理，且可被本地化成任意名字，问权威实现最稳
     if os.name != "nt":
